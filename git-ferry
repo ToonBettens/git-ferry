@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { echo "error: $*" >&2; exit 1; }
+warn() { echo "warning: $*" >&2; }
+
+require_git_repo() {
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git repository"
+}
+
+peer_key_branch() { echo "ferry.${1}.branch"; }
+peer_branch() { git config --get "$(peer_key_branch "$1")" 2>/dev/null || true; }
+
+ref_acked() { echo "refs/ferry/$1/acked"; }
+ref_last_exported() { echo "refs/ferry/$1/last_exported"; }
+
+tracking_remote() { echo "ferry-$1"; }
+tracking_ref() { echo "refs/remotes/$(tracking_remote "$1")/$2"; }
+
+ensure_peer_exists() {
+  [[ -n "$(peer_branch "$1")" ]] || die "peer '$1' is not set up. Run: git ferry setup $1 <branch>"
+}
+
+ensure_local_branch_exists() {
+  git show-ref --verify --quiet "refs/heads/$1" || die "local branch '$1' does not exist (expected refs/heads/$1)"
+}
+
+resolve_commit() { git rev-parse --verify "${1}^{commit}" 2>/dev/null; }
+is_ancestor() { git merge-base --is-ancestor "$1" "$2" 2>/dev/null; }
+
+write_meta_file() {
+  local file="$1" peer="$2" branch="$3" base="$4" tip="$5"
+  local created
+  created="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  cat >"$file" <<EOF
+format=1
+peer=$peer
+branch=$branch
+base=$base
+tip=$tip
+created_at=$created
+EOF
+}
+
+meta_get() {
+  local meta="$1" key="$2"
+  awk -F= -v k="$key" '$1==k{print substr($0, index($0,$2)); exit 0}' "$meta"
+}
+
+cmd_setup() {
+  local peer="${1:-}" branch="${2:-}"
+  [[ -n "$peer" && -n "$branch" ]] || die "usage: git ferry setup <peer> <branch>"
+  require_git_repo
+  ensure_local_branch_exists "$branch"
+  git config "$(peer_key_branch "$peer")" "$branch"
+  echo "Configured peer '$peer' exchange branch as '$branch'."
+}
+
+cmd_export() {
+  local peer="${1:-}" cargo="${2:-}"
+  [[ -n "$peer" && -n "$cargo" ]] || die "usage: git ferry export <peer> <cargo.ferry>"
+  require_git_repo
+  ensure_peer_exists "$peer"
+
+  local branch head tip base_oid=""
+  branch="$(peer_branch "$peer")"
+  ensure_local_branch_exists "$branch"
+  head="refs/heads/$branch"
+  tip="$(git rev-parse --verify "$head")"
+
+  if git show-ref --verify --quiet "$(ref_acked "$peer")"; then
+    base_oid="$(git rev-parse --verify "$(ref_acked "$peer")")"
+    if ! is_ancestor "$base_oid" "$tip"; then
+      die "acked base ($base_oid) is not an ancestor of $branch tip ($tip). Consider: git ferry ack $peer <older-commit>"
+    fi
+  fi
+
+  local tmp
+  tmp="$(mktemp -d)"
+  trap "rm -rf '$tmp'" EXIT
+
+  local bundle="$tmp/payload.bundle"
+  local meta="$tmp/ferry.meta"
+
+  if [[ -n "$base_oid" ]]; then
+    git bundle create "$bundle" "$base_oid..$head" >/dev/null
+  else
+    git bundle create "$bundle" "$head" >/dev/null
+  fi
+
+  write_meta_file "$meta" "$peer" "$branch" "$base_oid" "$tip"
+
+  tar -C "$tmp" -cf "$cargo" payload.bundle ferry.meta
+
+  git update-ref "$(ref_last_exported "$peer")" "$tip"
+
+  if [[ -n "$base_oid" ]]; then
+    echo "Exported incremental cargo for '$peer' ($branch: $base_oid -> $tip) to: $cargo"
+  else
+    echo "Exported bootstrap cargo for '$peer' ($branch tip $tip) to: $cargo"
+  fi
+}
+
+cmd_import() {
+  local peer="${1:-}" cargo="${2:-}"
+  [[ -n "$peer" && -n "$cargo" ]] || die "usage: git ferry import <peer> <cargo.ferry>"
+  require_git_repo
+  ensure_peer_exists "$peer"
+  [[ -f "$cargo" ]] || die "cargo file not found: $cargo"
+
+  local tmp
+  tmp="$(mktemp -d)"
+  trap "rm -rf '$tmp'" EXIT
+
+  tar -C "$tmp" -xf "$cargo" || die "failed to extract cargo: $cargo"
+
+  local bundle="$tmp/payload.bundle"
+  local meta="$tmp/ferry.meta"
+
+  [[ -f "$bundle" ]] || die "cargo missing payload.bundle"
+  [[ -f "$meta" ]] || die "cargo missing ferry.meta"
+
+  git bundle verify "$bundle" >/dev/null
+
+  local expected_branch meta_branch meta_tip
+  expected_branch="$(peer_branch "$peer")"
+  meta_branch="$(meta_get "$meta" "branch")"
+  meta_tip="$(meta_get "$meta" "tip")"
+
+  [[ -n "$meta_branch" ]] || die "metadata missing 'branch'"
+  [[ "$meta_branch" == "$expected_branch" ]] || die "bundle branch ('$meta_branch') != configured branch ('$expected_branch') for peer '$peer'"
+
+  echo "Cargo metadata: branch=$meta_branch tip=$meta_tip"
+
+  local tr
+  tr="$(tracking_ref "$peer" "$expected_branch")"
+  git fetch -q "$bundle" "refs/heads/$expected_branch:$tr"
+
+  echo "Imported into tracking ref: ${tr#refs/}"
+  echo "To apply, merge/rebase manually, e.g.:"
+  echo "  git merge $(tracking_remote "$peer")/$expected_branch"
+}
+
+cmd_ack() {
+  local peer="${1:-}" to="${2:-}"
+  [[ -n "$peer" ]] || die "usage: git ferry ack <peer> [<commit-ish>]"
+  require_git_repo
+  ensure_peer_exists "$peer"
+
+  local branch tip target
+  branch="$(peer_branch "$peer")"
+  ensure_local_branch_exists "$branch"
+  tip="$(git rev-parse --verify "refs/heads/$branch")"
+
+  if [[ -n "${to:-}" ]]; then
+    target="$(resolve_commit "$to" || true)"
+    [[ -n "$target" ]] || die "cannot resolve commit-ish: $to"
+  else
+    git show-ref --verify --quiet "$(ref_last_exported "$peer")" || die "no last_exported recorded for '$peer' (export first, or provide a commit-ish)"
+    target="$(git rev-parse --verify "$(ref_last_exported "$peer")")"
+  fi
+
+  is_ancestor "$target" "$tip" || die "ack target ($target) is not reachable from '$branch' tip ($tip)"
+  git update-ref "$(ref_acked "$peer")" "$target"
+  echo "Acked peer '$peer' at $target."
+}
+
+cmd_status_one() {
+  local peer="$1"
+  ensure_peer_exists "$peer"
+  local branch tip acked le tr_ref tr
+  branch="$(peer_branch "$peer")"
+
+  tip="(missing)"
+  git show-ref --verify --quiet "refs/heads/$branch" && tip="$(git rev-parse --verify "refs/heads/$branch")"
+
+  acked="(none)"
+  git show-ref --verify --quiet "$(ref_acked "$peer")" && acked="$(git rev-parse --verify "$(ref_acked "$peer")")"
+
+  le="(none)"
+  git show-ref --verify --quiet "$(ref_last_exported "$peer")" && le="$(git rev-parse --verify "$(ref_last_exported "$peer")")"
+
+  tr_ref="$(tracking_ref "$peer" "$branch")"
+  tr="(none)"
+  git show-ref --verify --quiet "$tr_ref" && tr="$(git rev-parse --verify "$tr_ref")"
+
+  echo "peer: $peer"
+  echo "  branch:        $branch"
+  echo "  local tip:     $tip"
+  echo "  acked:         $acked"
+  echo "  last_exported: $le"
+  echo "  imported tip:  $tr"
+}
+
+cmd_status() {
+  local peer="${1:-}"
+  require_git_repo
+  if [[ -n "$peer" ]]; then
+    cmd_status_one "$peer"
+    return 0
+  fi
+
+  local keys
+  keys="$(git config --name-only --get-regexp '^ferry\..*\.branch$' 2>/dev/null || true)"
+  [[ -n "$keys" ]] || { echo "No peers configured."; return 0; }
+
+  while IFS= read -r k; do
+    local p="${k#ferry.}"; p="${p%.branch}"
+    cmd_status_one "$p"
+  done <<<"$keys"
+}
+
+cmd_forget() {
+  local peer="${1:-}"
+  [[ -n "$peer" ]] || die "usage: git ferry forget <peer>"
+  require_git_repo
+
+  git config --unset-all "$(peer_key_branch "$peer")" 2>/dev/null || true
+
+  local refs
+  refs="$(git for-each-ref --format='%(refname)' "refs/ferry/$peer/" || true)"
+  if [[ -n "$refs" ]]; then
+    while IFS= read -r r; do git update-ref -d "$r" 2>/dev/null || true; done <<<"$refs"
+  fi
+
+  refs="$(git for-each-ref --format='%(refname)' "refs/remotes/$(tracking_remote "$peer")/" || true)"
+  if [[ -n "$refs" ]]; then
+    while IFS= read -r r; do git update-ref -d "$r" 2>/dev/null || true; done <<<"$refs"
+  fi
+
+  echo "Forgot peer '$peer' (config + refs + tracking refs removed)."
+}
+
+usage() {
+  cat <<EOF
+Usage:
+  git ferry setup <peer> <branch>
+  git ferry export <peer> <cargo.ferry>
+  git ferry import <peer> <cargo.ferry>
+  git ferry ack <peer> [<commit-ish>]
+  git ferry status [<peer>]
+  git ferry forget <peer>
+EOF
+}
+
+main() {
+  local cmd="${1:-}"; shift || true
+  case "$cmd" in
+    setup)  cmd_setup "$@" ;;
+    export) cmd_export "$@" ;;
+    import) cmd_import "$@" ;;
+    ack)    cmd_ack "$@" ;;
+    status) cmd_status "$@" ;;
+    forget) cmd_forget "$@" ;;
+    ""|-h|--help|help) usage ;;
+    *) die "unknown command: $cmd (use --help)" ;;
+  esac
+}
+main "$@"
