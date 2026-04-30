@@ -66,6 +66,23 @@ ferry-<peer>/<branch>
 ```
 No merge is done automatically.
 
+### Bootstrap
+```bash
+git ferry bootstrap <peer> <branch> <cargo.ferry>
+```
+Fetches into:
+Use this when the repo has no commits yet. It will:
+
+- configure the peer
+- import the cargo
+- create the branch from the imported history
+
+```
+ferry-<peer>/<branch>
+```
+No merge is done automatically.
+
+
 ### Acknowledge
 ```bash
 git ferry ack <peer>
@@ -105,9 +122,8 @@ git ferry export airlock /tmp/cargo.ferry
 
 **Receiver (airlock):**
 ```bash
-git ferry setup local main
-git ferry import local /tmp/cargo.ferry
-git merge --ff-only ferry-local/main
+git init
+git ferry bootstrap local main /tmp/cargo.ferry
 ```
 
 ---

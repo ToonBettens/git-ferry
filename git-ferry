@@ -141,6 +141,25 @@ cmd_import() {
   echo "  git merge $(tracking_remote "$peer")/$expected_branch"
 }
 
+cmd_bootstrap() {
+  local peer="${1:-}" branch="${2:-}" cargo="${3:-}"
+  [[ -n "$peer" && -n "$branch" && -n "$cargo" ]] || die "usage: git ferry bootstrap <peer> <branch> <cargo.ferry>"
+  require_git_repo
+  [[ -f "$cargo" ]] || die "cargo file not found: $cargo"
+
+  # set config first (even if branch doesn't exist yet)
+  git config "$(peer_key_branch "$peer")" "$branch"
+
+  # import into ferry tracking ref
+  cmd_import "$peer" "$cargo"
+
+  # create branch from imported history if missing
+  if ! git show-ref --verify --quiet "refs/heads/$branch"; then
+    git switch -c "$branch" "$(tracking_remote "$peer")/$branch"
+    echo "Created branch '$branch' from $(tracking_remote "$peer")/$branch"
+  fi
+}
+
 cmd_ack() {
   local peer="${1:-}" to="${2:-}"
   [[ -n "$peer" ]] || die "usage: git ferry ack <peer> [<commit-ish>]"
@@ -237,6 +256,7 @@ Usage:
   git ferry setup <peer> <branch>
   git ferry export <peer> <cargo.ferry>
   git ferry import <peer> <cargo.ferry>
+  git ferry bootstrap <peer> <branch> <cargo.ferry>
   git ferry ack <peer> [<commit-ish>]
   git ferry status [<peer>]
   git ferry forget <peer>
@@ -246,12 +266,13 @@ EOF
 main() {
   local cmd="${1:-}"; shift || true
   case "$cmd" in
-    setup)  cmd_setup "$@" ;;
-    export) cmd_export "$@" ;;
-    import) cmd_import "$@" ;;
-    ack)    cmd_ack "$@" ;;
-    status) cmd_status "$@" ;;
-    forget) cmd_forget "$@" ;;
+    setup)     cmd_setup "$@" ;;
+    export)    cmd_export "$@" ;;
+    import)    cmd_import "$@" ;;
+    bootstrap) cmd_bootstrap "$@" ;;
+    ack)       cmd_ack "$@" ;;
+    status)    cmd_status "$@" ;;
+    forget)    cmd_forget "$@" ;;
     ""|-h|--help|help) usage ;;
     *) die "unknown command: $cmd (use --help)" ;;
   esac
